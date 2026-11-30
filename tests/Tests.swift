@@ -1494,6 +1494,12 @@ do {
     expectEqual(slackPanelRow(["Captions are being generated in English (US).", "Change huddle language"]), nil,
                 "panel header is not a row")
     expectEqual(slackPanelRow(["Travis Taylor"]), nil, "speaker alone is not a row")
+    expectEqual(slackCaptionLanguageSwitch(header: "Les sous-titres seront générés dans English (US). "),
+                "Français (France)", "French Slack captioning in English switches to French")
+    expectEqual(slackCaptionLanguageSwitch(header: "Les sous-titres seront générés dans Français (France). "),
+                nil, "French Slack already captioning in French is left alone")
+    expectEqual(slackCaptionLanguageSwitch(header: "Captions will be generated in English (US)."),
+                nil, "English Slack is left alone")
 
     let a = k("T", "one"), b = k("E", "two"), c = k("T", "three"), d = k("E", "four"), e = k("T", "five")
     expectEqual(mergeCaptionPages([[a, b, c], [b, c, d], [c, d, e]]), [a, b, c, d, e],

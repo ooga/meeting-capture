@@ -3203,6 +3203,17 @@ func slackHuddleCandidates(titles: [String]) -> [Int] {
     return huddles + eligible.filter { !huddles.contains($0) }
 }
 
+/// The huddle language to switch to, read from the Captions panel header,
+/// or nil when nothing should change. Slack shown in French says "Les
+/// sous-titres seront générés dans <langue>." and its huddles still start in
+/// English, so French captions are asked for; any other interface language
+/// is left alone.
+func slackCaptionLanguageSwitch(header: String) -> String? {
+    let prefix = "Les sous-titres seront générés dans "
+    guard header.hasPrefix(prefix) else { return nil }
+    return header.dropFirst(prefix.count).hasPrefix("Français") ? nil : "Français (France)"
+}
+
 /// One Captions-panel row from its static texts: [speaker, text…]. The panel
 /// header ("Captions are being generated…", "Change huddle language") and
 /// anything without both a speaker and words is not a row.
@@ -3489,6 +3500,11 @@ final class SlackApp: MeetingApp {
     private var panelEnsured = false
     private var panelTries = 0
     private var nextPanelTry = Date.distantPast
+    /// Whether the huddle language was checked against Slack's interface
+    /// language. Tries are spaced and capped like the panel's.
+    private var languageChecked = false
+    private var languageTries = 0
+    private var nextLanguageTry = Date.distantPast
 
     /// The Leave button only exists while a huddle is up, so it — not the
     /// window title — is what identifies the huddle window. Titles proved
@@ -3647,6 +3663,9 @@ final class SlackApp: MeetingApp {
         panelEnsured = false
         panelTries = 0
         nextPanelTry = .distantPast
+        languageChecked = false
+        languageTries = 0
+        nextLanguageTry = .distantPast
         historyPhase = .toTop
         historyPages = []
         historyStill = 0
@@ -3680,12 +3699,69 @@ final class SlackApp: MeetingApp {
     /// the panel's list is already there.
     func maintainSurfaces(_ app: AXUIElement, pid: pid_t, now: Date,
                           popOutCaptions: Bool, popOutChat: Bool, popOutShare: Bool) {
+        ensurePanel(app, pid: pid, now: now)
+        ensureLanguage(app, pid: pid, now: now)
+    }
+
+    private func ensurePanel(_ app: AXUIElement, pid: pid_t, now: Date) {
         guard !panelEnsured, panelTries < 3, now >= nextPanelTry,
               let window = huddleWindow(app) else { return }
         if captionsPanelList(window) != nil { panelEnsured = true; return }
         panelTries += 1
         nextPanelTry = now.addingTimeInterval(20)
         if showCaptionsOverlay(window, pid: pid) != .unreachable { panelEnsured = true }
+    }
+
+    /// With Slack in French, huddles still start captioned in English, which
+    /// writes French speech as English nonsense. Switch the huddle to French
+    /// from the Captions panel header: its link opens a dialog of radio
+    /// buttons and a Continuer button. The language is the huddle's, so this
+    /// changes it for everyone in it, as Slack's own toast says.
+    private func ensureLanguage(_ app: AXUIElement, pid: pid_t, now: Date) {
+        guard !languageChecked, languageTries < 2, now >= nextLanguageTry,
+              let window = huddleWindow(app), let list = captionsPanelList(window),
+              let header = findElement(from: list, where: {
+                  axClasses($0).contains("p-huddle_event_log__header_text")
+              }) else { return }
+        let said = axStaticTexts(header).first ?? ""
+        guard let target = slackCaptionLanguageSwitch(header: said) else {
+            languageChecked = true
+            return
+        }
+        languageTries += 1
+        nextLanguageTry = now.addingTimeInterval(20)
+        func escape() {
+            let source = CGEventSource(stateID: .privateState)
+            CGEvent(keyboardEventSource: source, virtualKey: 53, keyDown: true)?.postToPid(pid)
+            CGEvent(keyboardEventSource: source, virtualKey: 53, keyDown: false)?.postToPid(pid)
+        }
+        guard let link = findElement(from: header, where: { axString($0, kAXRoleAttribute) == "AXButton" }),
+              AXUIElementPerformAction(link, kAXPressAction as CFString) == .success else {
+            status("Slack huddle language: no link to change it in the Captions panel; will try again")
+            return
+        }
+        usleep(1_000_000)
+        guard let dialog = findElement(from: window, where: { axClasses($0).contains("c-sk-modal") }),
+              let radio = findElement(from: dialog, where: {
+                  axString($0, kAXRoleAttribute) == "AXRadioButton" && axString($0, kAXTitleAttribute) == target
+              }) else {
+            escape()
+            status("Slack huddle language: no \(target) in the language dialog; closed it")
+            return
+        }
+        AXUIElementPerformAction(radio, kAXPressAction as CFString)
+        usleep(400_000)
+        guard let proceed = findElement(from: dialog, where: {
+                  axString($0, kAXRoleAttribute) == "AXButton" && axString($0, kAXTitleAttribute) == "Continuer"
+              }), !axClasses(proceed).contains("c-button--disabled") else {
+            escape()
+            status("Slack huddle language: choosing \(target) did not enable Continuer; closed the dialog")
+            return
+        }
+        AXUIElementPerformAction(proceed, kAXPressAction as CFString)
+        let from = said.replacingOccurrences(of: "Les sous-titres seront générés dans ", with: "")
+            .trimmingCharacters(in: CharacterSet(charactersIn: ". "))
+        status("Slack huddle language: switched captions from \(from) to \(target)")
     }
 
     func meetingOutOfView(pid: pid_t, title: String) -> Bool {
