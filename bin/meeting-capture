@@ -522,10 +522,19 @@ enum InputRefusal: Equatable, CustomStringConvertible {
 
 /// Would input at `point` land in the window with frame `windowFrame`, owned
 /// by `pid`? Nil means yes. Pure, so it is testable.
+///
+/// `hitPID` is the app the accessibility hit test finds at the point. Some
+/// apps lay click-through windows over the whole screen — LanguageTool for
+/// Desktop's "LanguageTool Overlay", measured at layer 3 with alpha 1 — and
+/// the window list cannot tell them from a real cover. The hit test, like the
+/// click itself, passes through them; when it lands in the target app, other
+/// apps' windows at the point are not in the way. The frame check still picks
+/// the right window of the app.
 func inputRefusal(at point: CGPoint, pid: pid_t, windowFrame: CGRect,
-                  windows: [ScreenWindow]) -> InputRefusal? {
+                  windows: [ScreenWindow], hitPID: pid_t? = nil) -> InputRefusal? {
     guard windowFrame.width > 0, windowFrame.height > 0 else { return .offscreen }
     guard windowFrame.contains(point) else { return .outsideWindow }
+    let windows = hitPID == pid ? windows.filter { $0.pid == pid } : windows
     guard let under = windowUnder(point, in: windows) else { return .offscreen }
     if under.pid == pid, framesMatch(under.bounds, windowFrame) { return nil }
     return .covered(under.pid == pid ? "another \(under.owner) window" : under.owner)
@@ -536,7 +545,17 @@ func liveInputRefusal(at point: CGPoint, in window: AXUIElement, pid: pid_t) -> 
     if sessionLocked() { return .locked }
     let (origin, size) = axFrame(window)
     return inputRefusal(at: point, pid: pid, windowFrame: CGRect(origin: origin, size: size),
-                        windows: screenWindows())
+                        windows: screenWindows(), hitPID: axHitPID(at: point))
+}
+
+/// The app owning the accessibility element at `point`, or nil when the hit
+/// test fails.
+func axHitPID(at point: CGPoint) -> pid_t? {
+    var element: AXUIElement?
+    guard AXUIElementCopyElementAtPosition(AXUIElementCreateSystemWide(), Float(point.x), Float(point.y),
+                                           &element) == .success, let element else { return nil }
+    var pid: pid_t = 0
+    return AXUIElementGetPid(element, &pid) == .success ? pid : nil
 }
 
 /// Bring the app forward and wait, briefly, until it really is in front.
@@ -989,6 +1008,17 @@ final class LiveView {
         stdout.write(Data((line + "\n").utf8))
         draw(pending)
     }
+}
+
+/// When a chat message was sent, from its id when that id is a millisecond
+/// timestamp falling within this recording, else now. Teams ids are usually
+/// such timestamps, but not always: on 2026-11-26 one read 2182001900396811720,
+/// a date millions of years ahead, and since stamps never move backwards every
+/// later line of the meeting was stamped with it and written without a time.
+func chatSentDate(id: String, startedAt: Date, now: Date) -> Date {
+    guard let millis = Double(id) else { return now }
+    let sent = Date(timeIntervalSince1970: millis / 1000)
+    return sent > startedAt && sent <= now.addingTimeInterval(60) ? sent : now
 }
 
 func elapsedString(from start: Date, to end: Date) -> String {
@@ -6064,7 +6094,7 @@ final class Session {
                 continue
             }
             guard !seenChatIDs.contains(message.id) else { continue }
-            let sent = Double(message.id).map { Date(timeIntervalSince1970: $0 / 1000) } ?? now
+            let sent = chatSentDate(id: message.id, startedAt: startedAt, now: now)
             // Identity commits immediately: the AX list is virtualized and the
             // message can vanish at any moment. If writes are broken, emit
             // queues it onto the ordered backlog instead of losing it.
@@ -6073,7 +6103,7 @@ final class Session {
                 kind: "chat",
                 speaker: message.author,
                 body: message.text,
-                at: sent > startedAt ? sent : now,
+                at: sent,
                 extra: ["message_id": message.id]
             )
         }

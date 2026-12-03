@@ -1494,6 +1494,16 @@ do {
     expectEqual(slackPanelRow(["Captions are being generated in English (US).", "Change huddle language"]), nil,
                 "panel header is not a row")
     expectEqual(slackPanelRow(["Travis Taylor"]), nil, "speaker alone is not a row")
+    do {
+        let start = Date(timeIntervalSince1970: 1_795_689_000), now = start.addingTimeInterval(300)
+        expectEqual(chatSentDate(id: "1795689131350", startedAt: start, now: now),
+                    Date(timeIntervalSince1970: 1_795_689_131.35), "a chat id within the recording is its send time")
+        expectEqual(chatSentDate(id: "2182001900396811720", startedAt: start, now: now), now,
+                    "a chat id far in the future is not a time")
+        expectEqual(chatSentDate(id: "1700000000000", startedAt: start, now: now), now,
+                    "a chat id before the recording is not used")
+        expectEqual(chatSentDate(id: "abc", startedAt: start, now: now), now, "a non-numeric chat id is not a time")
+    }
     expectEqual(slackCaptionLanguageSwitch(header: "Les sous-titres seront générés dans English (US). "),
                 "Français (France)", "French Slack captioning in English switches to French")
     expectEqual(slackCaptionLanguageSwitch(header: "Les sous-titres seront générés dans Français (France). "),
@@ -1917,6 +1927,21 @@ do {
                 "a fully transparent window is not counted")
     expectEqual(refusal([window(other, "Desktop", -20, meeting), meetingWindow]), nil,
                 "a negative-layer window is not counted")
+
+    // LanguageTool for Desktop, measured 2026-12-03: a click-through overlay
+    // over the whole screen, listed above every app window.
+    let overlay = window(other, "LanguageTool for Desktop", 3, CGRect(x: 0, y: 0, width: 3008, height: 1692))
+    expectEqual(refusal([overlay, meetingWindow]), .covered("LanguageTool for Desktop"),
+                "without a hit test, an overlay is taken for a cover")
+    expectEqual(inputRefusal(at: button, pid: teams, windowFrame: meeting, windows: [overlay, meetingWindow],
+                             hitPID: teams), nil,
+                "the hit test lands in the target through the overlay: click")
+    expectEqual(inputRefusal(at: button, pid: teams, windowFrame: meeting, windows: [overlay, meetingWindow],
+                             hitPID: other), .covered("LanguageTool for Desktop"),
+                "the hit test lands in the other app: it really covers the point")
+    expectEqual(inputRefusal(at: button, pid: teams, windowFrame: meeting, windows: [overlay, chat, meetingWindow],
+                             hitPID: teams), .covered("another Microsoft Teams window"),
+                "past the overlay, the app's own other window on top is still the wrong window")
 
     expectEqual(refusal([meetingWindow], at: CGPoint(x: 50, y: 50)), .outsideWindow,
                 "a target outside its own window is refused, not clicked through to whatever is there")
