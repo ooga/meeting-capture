@@ -7193,161 +7193,167 @@ var lastWaitingApps: [String] = []
 var lastProcessWarning = Date.distantPast
 
 while !stopRequested {
-    let now = Date()
+    // A command-line loop has no run loop to drain autoreleased objects, so
+    // every NSRunningApplication, bridged string and window list a pass
+    // creates would stay forever: measured at 2.2 GB after a week. A pool
+    // per pass frees them.
+    autoreleasepool {
+        let now = Date()
 
-    // Scanning trees is expensive, and pointless several times a second:
-    // joining and leaving are not that urgent.
-    if !options.once && now.timeIntervalSince(lastMeetingCheck) >= 2 {
-        lastMeetingCheck = now
+        // Scanning trees is expensive, and pointless several times a second:
+        // joining and leaving are not that urgent.
+        if !options.once && now.timeIntervalSince(lastMeetingCheck) >= 2 {
+            lastMeetingCheck = now
 
-        if session == nil {
-            // Look for a call in any supported app, re-resolving pids as apps
-            // are quit and reopened.
-            let candidates = runningApps()
-            // Drop wake bookkeeping for pids that no longer exist so app
-            // restarts start fresh. LOAD-BEARING: the attached session's pid
-            // rides along unconditionally — a pid lookup can miss it transiently, and
-            // pruning its entry mid-hollow-period would reset the attempt
-            // counts the "hollow for Ns" warnings count on.
-            let alive = Set(candidates.map(\.pid)).union(attachment.map { [$0.pid] } ?? [])
-            waker.prune(alive: alive)
-            var unreadable: [String] = []
-            var waiting: [String] = []
-            for candidate in candidates {
-                guard waker.ensureReadable(candidate, now: now) else {
-                    unreadable.append(candidate.meetingApp.displayName)
-                    continue
-                }
-                guard let anchor = candidate.meetingApp.meetingAnchor(candidate.element) else {
-                    waiting.append(candidate.meetingApp.displayName)
-                    continue
-                }
-                let title = candidate.meetingApp.meetingTitle(candidate.element, anchor: anchor)
-                attachment = candidate
-                session = Session(options: options, live: live, meetingApp: candidate.meetingApp, title: title)
-                if let session { startSlides(candidate, title: title, session: session) }
-                leaveMissingSince = nil
-                if !options.quiet {
-                    status("joined \"\(title)\" in \(candidate.meetingApp.displayName) (pid \(candidate.pid))")
-                }
-                break
-            }
-            if session == nil, !unreadable.isEmpty, now.timeIntervalSince(lastUnreadableWarning) > 60 {
-                lastUnreadableWarning = now
-                if !options.quiet {
-                    status("cannot read the accessibility tree of \(unreadable.joined(separator: ", "))")
-                }
-            }
-            if session == nil, !waiting.isEmpty, waiting != lastWaitingApps {
-                // Transition log (app opened/quit/reopened), not a heartbeat:
-                // a Slack idling all day would otherwise spam every 30s.
-                lastWaitingApps = waiting
-                if !options.quiet {
-                    status("\(waiting.joined(separator: ", ")) is running, waiting for a meeting")
-                }
-            } else if session != nil || waiting.isEmpty {
-                lastWaitingApps = []
-            }
-        } else if let current = attachment {
-            func endSession(_ reason: String) {
-                if !options.quiet { status("\(reason), ending session") }
-                stopSlides()
-                session?.finish(at: now)
-                session = nil
-                attachment = nil
-                leaveMissingSince = nil
-                treeUnreadableSince = nil
-            }
-
-            if let forced = options.pid {
-                if forced != current.pid {
-                    endSession("\(current.meetingApp.displayName) restarted")
-                }
-            } else {
-                switch queryProcess(matching: current.meetingApp.processPattern) {
-                case .running(let livePID):
-                    // A new pid means a different instance entirely.
-                    if livePID != current.pid {
-                        endSession("\(current.meetingApp.displayName) restarted")
+            if session == nil {
+                // Look for a call in any supported app, re-resolving pids as apps
+                // are quit and reopened.
+                let candidates = runningApps()
+                // Drop wake bookkeeping for pids that no longer exist so app
+                // restarts start fresh. LOAD-BEARING: the attached session's pid
+                // rides along unconditionally — a pid lookup can miss it transiently, and
+                // pruning its entry mid-hollow-period would reset the attempt
+                // counts the "hollow for Ns" warnings count on.
+                let alive = Set(candidates.map(\.pid)).union(attachment.map { [$0.pid] } ?? [])
+                waker.prune(alive: alive)
+                var unreadable: [String] = []
+                var waiting: [String] = []
+                for candidate in candidates {
+                    guard waker.ensureReadable(candidate, now: now) else {
+                        unreadable.append(candidate.meetingApp.displayName)
+                        continue
                     }
-                case .notRunning:
-                    // The lookup is name-based against a snapshot that can go
-                    // stale; the pid itself is the ground truth. A pid that is
-                    // still alive means the snapshot is lying — a blind lookup
-                    // once ran for three days and would have called every
-                    // meeting over the moment it started.
-                    if kill(current.pid, 0) == 0 || errno == EPERM {
-                        if now.timeIntervalSince(lastProcessWarning) > 60 {
-                            lastProcessWarning = now
-                            status("\(current.meetingApp.displayName) is running but the app list cannot see it; trusting the process")
-                        }
-                    } else {
-                        // Quitting the app ends the meeting as surely as leaving does.
-                        endSession("\(current.meetingApp.displayName) quit")
+                    guard let anchor = candidate.meetingApp.meetingAnchor(candidate.element) else {
+                        waiting.append(candidate.meetingApp.displayName)
+                        continue
                     }
-                case .failed(let why):
-                    // The lookup itself failed; that says nothing about the app,
-                    // and ending the session here would truncate an active meeting.
-                    if now.timeIntervalSince(lastProcessWarning) > 60 {
-                        lastProcessWarning = now
-                        status("cannot tell whether \(current.meetingApp.displayName) is still running (\(why)); assuming it is")
+                    let title = candidate.meetingApp.meetingTitle(candidate.element, anchor: anchor)
+                    attachment = candidate
+                    session = Session(options: options, live: live, meetingApp: candidate.meetingApp, title: title)
+                    if let session { startSlides(candidate, title: title, session: session) }
+                    leaveMissingSince = nil
+                    if !options.quiet {
+                        status("joined \"\(title)\" in \(candidate.meetingApp.displayName) (pid \(candidate.pid))")
                     }
+                    break
                 }
-            }
-            if session != nil && axChildren(current.element).isEmpty {
-                // A failed read is not evidence that the call ended — but if it
-                // never recovers we are stuck watching a tree that will never
-                // answer, and would miss every later meeting.
-                let since = treeUnreadableSince ?? now
-                treeUnreadableSince = since
-                if now.timeIntervalSince(since) > 30 {
-                    endSession("lost the \(current.meetingApp.displayName) accessibility tree")
-                } else if now.timeIntervalSince(lastUnreadableWarning) > 60 {
+                if session == nil, !unreadable.isEmpty, now.timeIntervalSince(lastUnreadableWarning) > 60 {
                     lastUnreadableWarning = now
                     if !options.quiet {
-                        status("cannot read the \(current.meetingApp.displayName) accessibility tree")
+                        status("cannot read the accessibility tree of \(unreadable.joined(separator: ", "))")
                     }
                 }
-            } else if let anchor = current.meetingApp.meetingAnchor(current.element) {
-                if let active = session, current.meetingApp.meetingMinimized(current.element) {
-                    active.wentOutOfView()
-                } else if session?.outOfView == true {
-                    session?.backInView()
-                } else if leaveMissingSince != nil, let previous = lastAnchor, !CFEqual(previous, anchor) {
-                    // Back after an absence as a different element: the
-                    // meeting was left and rejoined faster than the debounce
-                    // below, and the app may have reset its captions
-                    // meanwhile (Slack does).
-                    session?.meetingRejoined()
+                if session == nil, !waiting.isEmpty, waiting != lastWaitingApps {
+                    // Transition log (app opened/quit/reopened), not a heartbeat:
+                    // a Slack idling all day would otherwise spam every 30s.
+                    lastWaitingApps = waiting
+                    if !options.quiet {
+                        status("\(waiting.joined(separator: ", ")) is running, waiting for a meeting")
+                    }
+                } else if session != nil || waiting.isEmpty {
+                    lastWaitingApps = []
                 }
-                lastAnchor = anchor
-                leaveMissingSince = nil
-                treeUnreadableSince = nil
-            } else {
-                treeUnreadableSince = nil
-                // Debounce: the Leave button vanishes during UI transitions.
-                let missingSince = leaveMissingSince ?? now
-                leaveMissingSince = missingSince
-                if now.timeIntervalSince(missingSince) > 10 {
-                    // A window that still exists out of view is a meeting
-                    // still going on; only its closing ends the session.
-                    if let active = session,
-                       current.meetingApp.meetingOutOfView(pid: current.pid, title: active.title) {
+            } else if let current = attachment {
+                func endSession(_ reason: String) {
+                    if !options.quiet { status("\(reason), ending session") }
+                    stopSlides()
+                    session?.finish(at: now)
+                    session = nil
+                    attachment = nil
+                    leaveMissingSince = nil
+                    treeUnreadableSince = nil
+                }
+
+                if let forced = options.pid {
+                    if forced != current.pid {
+                        endSession("\(current.meetingApp.displayName) restarted")
+                    }
+                } else {
+                    switch queryProcess(matching: current.meetingApp.processPattern) {
+                    case .running(let livePID):
+                        // A new pid means a different instance entirely.
+                        if livePID != current.pid {
+                            endSession("\(current.meetingApp.displayName) restarted")
+                        }
+                    case .notRunning:
+                        // The lookup is name-based against a snapshot that can go
+                        // stale; the pid itself is the ground truth. A pid that is
+                        // still alive means the snapshot is lying — a blind lookup
+                        // once ran for three days and would have called every
+                        // meeting over the moment it started.
+                        if kill(current.pid, 0) == 0 || errno == EPERM {
+                            if now.timeIntervalSince(lastProcessWarning) > 60 {
+                                lastProcessWarning = now
+                                status("\(current.meetingApp.displayName) is running but the app list cannot see it; trusting the process")
+                            }
+                        } else {
+                            // Quitting the app ends the meeting as surely as leaving does.
+                            endSession("\(current.meetingApp.displayName) quit")
+                        }
+                    case .failed(let why):
+                        // The lookup itself failed; that says nothing about the app,
+                        // and ending the session here would truncate an active meeting.
+                        if now.timeIntervalSince(lastProcessWarning) > 60 {
+                            lastProcessWarning = now
+                            status("cannot tell whether \(current.meetingApp.displayName) is still running (\(why)); assuming it is")
+                        }
+                    }
+                }
+                if session != nil && axChildren(current.element).isEmpty {
+                    // A failed read is not evidence that the call ended — but if it
+                    // never recovers we are stuck watching a tree that will never
+                    // answer, and would miss every later meeting.
+                    let since = treeUnreadableSince ?? now
+                    treeUnreadableSince = since
+                    if now.timeIntervalSince(since) > 30 {
+                        endSession("lost the \(current.meetingApp.displayName) accessibility tree")
+                    } else if now.timeIntervalSince(lastUnreadableWarning) > 60 {
+                        lastUnreadableWarning = now
+                        if !options.quiet {
+                            status("cannot read the \(current.meetingApp.displayName) accessibility tree")
+                        }
+                    }
+                } else if let anchor = current.meetingApp.meetingAnchor(current.element) {
+                    if let active = session, current.meetingApp.meetingMinimized(current.element) {
                         active.wentOutOfView()
-                    } else {
-                        endSession("left \"\(session?.title ?? "")\"")
+                    } else if session?.outOfView == true {
+                        session?.backInView()
+                    } else if leaveMissingSince != nil, let previous = lastAnchor, !CFEqual(previous, anchor) {
+                        // Back after an absence as a different element: the
+                        // meeting was left and rejoined faster than the debounce
+                        // below, and the app may have reset its captions
+                        // meanwhile (Slack does).
+                        session?.meetingRejoined()
+                    }
+                    lastAnchor = anchor
+                    leaveMissingSince = nil
+                    treeUnreadableSince = nil
+                } else {
+                    treeUnreadableSince = nil
+                    // Debounce: the Leave button vanishes during UI transitions.
+                    let missingSince = leaveMissingSince ?? now
+                    leaveMissingSince = missingSince
+                    if now.timeIntervalSince(missingSince) > 10 {
+                        // A window that still exists out of view is a meeting
+                        // still going on; only its closing ends the session.
+                        if let active = session,
+                           current.meetingApp.meetingOutOfView(pid: current.pid, title: active.title) {
+                            active.wentOutOfView()
+                        } else {
+                            endSession("left \"\(session?.title ?? "")\"")
+                        }
                     }
                 }
             }
         }
-    }
 
-    if let active = session, let current = attachment {
-        for event in slideCapture?.takeEvents() ?? [] { active.noteSlide(event) }
-        active.tick(app: current.element, pid: current.pid, now: now)
-        usleep(options.intervalMs * 1000)
-    } else {
-        usleep(options.idleIntervalMs * 1000)
+        if let active = session, let current = attachment {
+            for event in slideCapture?.takeEvents() ?? [] { active.noteSlide(event) }
+            active.tick(app: current.element, pid: current.pid, now: now)
+            usleep(options.intervalMs * 1000)
+        } else {
+            usleep(options.idleIntervalMs * 1000)
+        }
     }
 }
 
