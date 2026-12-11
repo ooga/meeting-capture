@@ -3737,6 +3737,15 @@ final class SlackApp: MeetingApp {
         guard !panelEnsured, panelTries < 3, now >= nextPanelTry,
               let window = huddleWindow(app) else { return }
         if captionsPanelList(window) != nil { panelEnsured = true; return }
+        // A Captions tab in the side panel means captions are already on:
+        // selecting it is enough, without opening the ⋮ menu over the huddle.
+        if let tab = findElement(from: window, where: isCaptionsTab) {
+            panelEnsured = true
+            historyPressedTab = true
+            AXUIElementPerformAction(tab, kAXPressAction as CFString)
+            status("selected Slack's Captions tab, already in the side panel")
+            return
+        }
         panelTries += 1
         nextPanelTry = now.addingTimeInterval(20)
         if showCaptionsOverlay(window, pid: pid) != .unreachable { panelEnsured = true }
